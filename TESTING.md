@@ -83,6 +83,9 @@ residual line should be ≪ 1 ppm. For comparison, the old code drifted at the f
   `Aligning`, relock within about 30 s, and the **same** mean offset as before (±1 ms).
 - Change the sample rate in Voicemeeter (48 → 44.1 kHz): `Restarting output: sample rate changed`, lock again.
 - Restart the sender with the same stream name: `Restarting output: frame counter jumped (sender restarted)`.
+- Change `VBAN Target Latency` in HA (e.g. 60 → 80 ms): `Restarting output: target latency changed to 80 ms`, a short
+  gap, `Aligning`, lock within about 30 s, and the measured offset moves by the change (+20 ms ±1 ms). Set it back
+  and the offset returns to its old value.
 
 ## Troubleshooting
 

@@ -55,6 +55,12 @@ text_sensor:
       name: "Stream Name"
     src_ip:
       name: "Source IP"
+
+number:
+  - platform: vban_receiver
+    target_latency:
+      name: "VBAN Target Latency"
+      # restore_value: true        # Optional, default true: keep the last value set from HA across reboots
 ```
 
 | Parameter             | Required | Default | Description                                                     |
@@ -71,6 +77,13 @@ text_sensor:
 | `i2s_lrclk_pin`       | ✅       | —       | I2S LRCLK pin                                                   |
 | `i2s_bclk_pin`        | ✅       | —       | I2S BCLK pin                                                    |
 | `i2s_mclk_pin`        | ❌       | —       | I2S MCLK pin                                                    |
+
+### Target latency number
+
+`target_latency` is a config entity (40–300 ms, 1 ms steps) for setting the target from Home Assistant. On boot it
+starts from the last value set in HA, or from `target_latency_ms` if none was saved (or `restore_value: false`).
+Changing it while a stream plays rebuilds the output: expect a gap of about the new target, an `Aligning` step,
+and a fresh lock (about 30 s; the clock-mismatch estimate is kept).
 
 ### Sensors
 

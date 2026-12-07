@@ -30,6 +30,10 @@ CONF_TARGET_LATENCY_MS = "target_latency_ms"
 CONF_SERVO_TIME_CONSTANT = "servo_time_constant"
 CONF_MAX_CORRECTION_PPM = "max_correction_ppm"
 
+# Shared with the target_latency number.
+TARGET_LATENCY_MIN_MS = 40
+TARGET_LATENCY_MAX_MS = 300
+
 CONF_I2S_DOUT_PIN = "i2s_dout_pin"
 CONF_I2S_MCLK_PIN = "i2s_mclk_pin"
 CONF_I2S_BCLK_PIN = "i2s_bclk_pin"
@@ -50,7 +54,9 @@ CONFIG_SCHEMA = cv.All(
         cv.Optional(CONF_SRC_IP): cv.string,
         cv.Optional(CONF_IDLE_TIMEOUT_MS, default=1500): cv.positive_int,
         # Total ring + DMA latency held by the output; the DMA queue alone is 12 ms.
-        cv.Optional(CONF_TARGET_LATENCY_MS, default=60): cv.int_range(min=40, max=300),
+        cv.Optional(CONF_TARGET_LATENCY_MS, default=60): cv.int_range(
+            min=TARGET_LATENCY_MIN_MS, max=TARGET_LATENCY_MAX_MS
+        ),
         # Rate servo: closed-loop time constant and correction limit.
         cv.Optional(CONF_SERVO_TIME_CONSTANT, default="30s"): cv.All(
             cv.positive_time_period_milliseconds,

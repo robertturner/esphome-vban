@@ -11,6 +11,10 @@
 #ifdef USE_TEXT_SENSOR
 #include "esphome/components/text_sensor/text_sensor.h"
 #endif
+#ifdef USE_NUMBER
+#include "esphome/components/number/number.h"
+#include "esphome/core/preferences.h"
+#endif
 
 #include <lwip/sockets.h>
 #include <arpa/inet.h>
@@ -284,6 +288,13 @@ class VBANReceiver : public PollingComponent {
   void set_src_ip(const std::string src_ip) { src_ip_ = network::IPAddress(src_ip); }
   void set_idle_timeout_ms(uint32_t ms) { idle_timeout_ms_ = ms; }
   void set_target_latency_ms(uint32_t ms) { target_latency_ms_ = ms; }
+  uint32_t get_target_latency_ms() const { return target_latency_ms_; }
+  // Main-loop side of a runtime change (the target_latency number): the socket
+  // task applies it, restarting the output if it is playing.
+  void request_target_latency_ms(uint32_t ms) {
+	target_latency_ms_ = ms;
+	pending_target_ms_.store(ms);
+  }
   void set_servo_time_constant(float seconds) { servo_time_constant_s_ = seconds; }
   void set_max_correction_ppm(float ppm) { max_correction_ppm_ = ppm; }
   void set_dout_pin(int dout_pin) { dout_pin_ = (gpio_num_t)dout_pin; }
@@ -451,6 +462,8 @@ class VBANReceiver : public PollingComponent {
 		vTaskDelay(1);
 	  }
 
+	  apply_pending_target_();
+
 	  // Also covers a stream whose output failed to start, so its sensors clear.
 	  if ((playing() || start_failed_) && (millis() - last_packet_ms_) > idle_timeout_ms_)
 		stop_playback_();
@@ -458,6 +471,25 @@ class VBANReceiver : public PollingComponent {
 		periodic_();
     }
 	vTaskDelete(0);
+  }
+
+  // Socket task: take a target set from Home Assistant. The ring is sized for
+  // the target, so a playing output is rebuilt and buffers up to the new one
+  // (an audible gap of about the new target). The servo integral is kept.
+  void apply_pending_target_() {
+	const uint32_t ms = pending_target_ms_.exchange(0);
+	if (ms == 0 || ms == engine_.target_latency_ms())
+	  return;
+	engine_.set_target_latency_ms(ms);
+	if (!playing()) {
+	  ESP_LOGI("vban_rx", "Target latency set to %u ms", (unsigned) ms);
+	  return;
+	}
+	ESP_LOGI("vban_rx", "Restarting output: target latency changed to %u ms", (unsigned) ms);
+	const uint32_t sr = engine_.sample_rate();
+	engine_.stop();
+	playing_ = false;
+	start_playback_(sr);
   }
 
   bool handle_packet_(const VBanPacket &packet, const network::IPAddress &from_ip) {
@@ -714,7 +746,8 @@ class VBANReceiver : public PollingComponent {
   uint32_t last_start_attempt_ms_{0};
   uint32_t last_periodic_ms_{0};
   uint32_t last_report_ms_{0};
-  uint32_t target_latency_ms_{60};
+  uint32_t target_latency_ms_{60};          // main loop's copy (config, number, dump_config)
+  std::atomic<uint32_t> pending_target_ms_{0};  // main loop -> socket task, 0 = none
 
   // Rate servo state (socket task only, except the atomics).
   static constexpr float ALIGN_THRESHOLD_MS = 0.5f;
@@ -768,8 +801,43 @@ class VBANReceiver : public PollingComponent {
   sensor::Sensor *underruns_sensor_{nullptr};
   sensor::Sensor *overruns_sensor_{nullptr};
   sensor::Sensor *packets_lost_sensor_{nullptr};
-#endif // USE_SENSOR  
+#endif // USE_SENSOR
 };
+
+#ifdef USE_NUMBER
+// Target latency as a Home Assistant config entity. Starts from the YAML
+// target_latency_ms, or from the last value set if restore_value is on.
+class TargetLatencyNumber : public number::Number, public Component, public Parented<VBANReceiver> {
+ public:
+  void set_restore_value(bool restore) { restore_value_ = restore; }
+
+  void setup() override {
+	float value = (float) this->parent_->get_target_latency_ms();
+	if (restore_value_) {
+	  pref_ = this->make_entity_preference<float>();
+	  float saved;
+	  if (pref_.load(&saved) && saved >= this->traits.get_min_value() && saved <= this->traits.get_max_value())
+		value = saved;
+	}
+	this->parent_->request_target_latency_ms((uint32_t) lroundf(value));
+	this->publish_state(value);
+  }
+
+  void dump_config() override { LOG_NUMBER("", "VBAN Target Latency", this); }
+
+ protected:
+  void control(float value) override {
+	this->parent_->request_target_latency_ms((uint32_t) lroundf(value));
+	this->publish_state(value);
+	if (restore_value_)
+	  pref_.save(&value);
+  }
+
+  static constexpr const char *TAG = "vban_rx";
+  bool restore_value_{true};
+  ESPPreferenceObject pref_;
+};
+#endif  // USE_NUMBER
 
 }  // namespace vban_receiver
 }  // namespace esphome
