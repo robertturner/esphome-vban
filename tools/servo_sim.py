@@ -18,9 +18,9 @@ import math
 import random
 
 FS = 48000
-DESC = 4
-F = FS * 5 // 1000            # frames per DMA buffer
-TARGET_MS = 50
+DESC = 3
+F = FS * 4 // 1000            # frames per DMA buffer
+TARGET_MS = 60
 TAU = 30.0
 MAX_PPM = 200.0
 APLL_STEP_PPM = 0.4           # tune resolution

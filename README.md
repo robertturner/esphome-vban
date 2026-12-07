@@ -25,7 +25,7 @@ vban_receiver:
   listen_port: 6980             # optional, defaults to 6980
   stream_name: "TTS1"           # 16 chars max. Optional. If empty or not defined then accepts any incoming stream
   idle_timeout_ms: 1500         # Disables output after timeout
-  target_latency_ms: 50         # Buffer + DMA latency held by the rate servo
+  target_latency_ms: 60         # Buffer + DMA latency held by the rate servo
   servo_time_constant: 30s      # Optional, rate servo closed-loop time constant
   max_correction_ppm: 200       # Optional, rate servo limit
   update_interval: 10s          # Optional, how often the diagnostic sensors publish
@@ -63,7 +63,7 @@ text_sensor:
 | `stream_name`         | ❌       | —       | Stream to accept, or any (16 chars max)                         |
 | `src_ip`              | ❌       | —       | Only accept packets from this address                           |
 | `idle_timeout_ms`     | ❌       | `1500`  | Duration without packets before the output stops                |
-| `target_latency_ms`   | ❌       | `50`    | Total latency held (ring buffer + 20 ms DMA), 40–300 ms         |
+| `target_latency_ms`   | ❌       | `60`    | Total latency held (ring buffer + 12 ms DMA), 40–300 ms         |
 | `servo_time_constant` | ❌       | `30s`   | Rate servo time constant (5 s – 10 min); larger = smoother/slower |
 | `max_correction_ppm`  | ❌       | `200`   | Rate servo correction limit                                     |
 | `update_interval`     | ❌       | `10s`   | Publishing interval of the diagnostic sensors                   |
@@ -83,18 +83,18 @@ text_sensor:
 | `overruns`        | —    | Packets dropped because the buffer was full                                                |
 | `packets_lost`    | —    | Packets missing from the VBAN frame counter (replaced by silence)                         |
 
-RAM: the ring buffer is `target + max(50 ms, target/2)` of 16-bit stereo, e.g. 19 KB at 48 kHz / 50 ms. It is
+RAM: the ring buffer is `target + max(50 ms, target/2)` of 16-bit stereo, e.g. 21 KB at 48 kHz / 60 ms. It is
 allocated in internal RAM when a stream starts.
 
-Late packets: the DMA part (~17.5 ms on average) gives no protection against stalls, only the ring does. A network
-stall of up to about `target_latency_ms − 25 ms` plays through; a longer one underruns and re-buffers. At the
-default 50 ms that is about 25 ms (in `tools/servo_sim.py`, a 25 ms stall plays through and a 30 ms stall
-underruns). If your sender or network can deliver packets 30+ ms late, raise `target_latency_ms`.
+Late packets: the DMA part (10 ms on average) gives no protection against stalls, only the ring does. A network
+stall of up to about `target_latency_ms − 15 ms` plays through; a longer one underruns and re-buffers. At the
+default 60 ms that is about 45 ms (in `tools/servo_sim.py`, a 45 ms stall plays through and a 50 ms stall
+underruns). If your sender or network can deliver packets later than that, raise `target_latency_ms`.
 
 ## How it works
 
 - **Ring buffer + ISR-fed DMA.** The socket task writes packets into a ring buffer. The I2S `on_sent` interrupt
-  refills each DMA buffer (4 × 5 ms) the moment it finishes, so the DMA always holds the same amount of audio and
+  refills each DMA buffer (3 × 4 ms) the moment it finishes, so the DMA always holds the same amount of audio and
   everything variable is in the ring.
 - **Fill measurement.** The ring level is integrated over time at every push and pop. Ring average + DMA gives
   the exact time-averaged latency, regardless of packet size, bursts, or how packets line up with DMA interrupts.
@@ -112,7 +112,7 @@ underruns). If your sender or network can deliver packets 30+ ms late, raise `ta
 Logs (INFO) every 10 s while playing:
 
 ```
-[vban_rx] fill 50.01 ms (err +0.01), rate +41.3 ppm (I +41.2), LOCKED, underruns 0, overruns 0, lost 0
+[vban_rx] fill 60.01 ms (err +0.01), rate +41.3 ppm (I +41.2), LOCKED, underruns 0, overruns 0, lost 0
 ```
 
 Notes:

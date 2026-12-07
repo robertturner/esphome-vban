@@ -30,8 +30,8 @@ class PlaybackEngine {
     int ws{-1};
   };
 
-  static constexpr uint32_t DMA_DESC_NUM = 4;
-  static constexpr uint32_t DMA_BUFFER_MS = 5;  // 4 x 5 ms = 20 ms of DMA
+  static constexpr uint32_t DMA_DESC_NUM = 3;
+  static constexpr uint32_t DMA_BUFFER_MS = 4;  // 3 x 4 ms = 12 ms of DMA (10 ms on average)
   static constexpr uint32_t BYTES_PER_FRAME = 4;  // 16-bit stereo
 
   void set_pins(const Pins &pins) { pins_ = pins; }
@@ -80,7 +80,7 @@ class PlaybackEngine {
   void write_ring_(const uint8_t *src, uint32_t frames);
 
   Pins pins_;
-  uint32_t target_ms_{50};
+  uint32_t target_ms_{60};
   uint32_t rate_{0};
   i2s_chan_handle_t chan_{nullptr};
   bool apll_ref_held_{false};

@@ -714,7 +714,7 @@ class VBANReceiver : public PollingComponent {
   uint32_t last_start_attempt_ms_{0};
   uint32_t last_periodic_ms_{0};
   uint32_t last_report_ms_{0};
-  uint32_t target_latency_ms_{50};
+  uint32_t target_latency_ms_{60};
 
   // Rate servo state (socket task only, except the atomics).
   static constexpr float ALIGN_THRESHOLD_MS = 0.5f;

@@ -37,13 +37,13 @@ Test Voicemeeter engine restarts separately; any change there is the sender's, n
 After the first packet:
 
 ```
-[I][vban_rx]: Output started: 48000 Hz, MCLK 12288000 Hz, target 50 ms, DMA 4 x 240 frames, ring 4800 frames
+[I][vban_rx]: Output started: 48000 Hz, MCLK 12288000 Hz, target 60 ms, DMA 3 x 192 frames, ring 5280 frames
 [D][vban_rx]: Stream 'Stream1' started
 [I][vban_rx]: Aligning: stepping buffer by -2.41 ms          <- ~2 s in, once per start (may be absent if < 0.5 ms)
-[I][vban_rx]: fill 50.31 ms (err +0.31), rate +38.0 ppm (I +17.4), tracking, underruns 0, overruns 0, lost 0
+[I][vban_rx]: fill 60.31 ms (err +0.31), rate +38.0 ppm (I +17.4), tracking, underruns 0, overruns 0, lost 0
 ...
-[I][vban_rx]: Rate servo LOCKED: fill 50.02 ms, correction +41.1 ppm
-[I][vban_rx]: fill 50.01 ms (err +0.01), rate +41.2 ppm (I +41.2), LOCKED, underruns 0, overruns 0, lost 0
+[I][vban_rx]: Rate servo LOCKED: fill 60.02 ms, correction +41.1 ppm
+[I][vban_rx]: fill 60.01 ms (err +0.01), rate +41.2 ppm (I +41.2), LOCKED, underruns 0, overruns 0, lost 0
 ```
 
 When locked:
