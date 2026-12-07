@@ -1,6 +1,6 @@
 #pragma once
 #include "esphome.h"
-#include <driver/i2s_std.h>
+#include "playback_engine.h"
 #include <esp_system.h>
 #include <esp_idf_version.h>
 
@@ -21,6 +21,7 @@
 #include <vector>
 #include <algorithm>
 #include <memory>
+#include <cmath>
 #include <mutex>
 #include <atomic>
 
@@ -29,140 +30,6 @@ namespace vban_receiver {
 
 static const uint8_t VBAN_SR_16000 = 8;
 static const uint8_t VBAN_SR_48000 = 3;
-
-class AudioOutput
-{
-public:
-    AudioOutput() : _tx_handle(0) { }
-    virtual ~AudioOutput() { }
-
-    virtual bool setRate(int hz) = 0;
-    virtual int getRate() const = 0;
-
-	virtual bool isRunning() const = 0;
-
-    virtual bool begin(std::function<void(i2s_chan_handle_t)> initCallback = 0) = 0;
-    virtual bool consumeSample(const int16_t sample[2]) = 0;
-    virtual bool stop() = 0;
-
-    i2s_chan_handle_t getHandle() const { return _tx_handle; }
-protected:
-    i2s_chan_handle_t _tx_handle;
-};
-
-static constexpr uint32_t I2S_DMA_BUF_COUNT_DEFAULT  = 8;
-static constexpr uint32_t I2S_DMA_BUF_SIZE_DEFAULT   = 256;
-
-class AudioOutputI2S : public AudioOutput
-{
-public:
-    AudioOutputI2S(int dout_pin, int mclk_pin, int bclk_pin, int ws_pin) : hertz(48000),
-                                                                                        i2sOn(false),
-                                                                                        dout_pin(dout_pin),
-                                                                                        mclk_pin(mclk_pin),
-                                                                                        bclk_pin(bclk_pin),
-                                                                                        ws_pin(ws_pin)
-	{ }
-    virtual ~AudioOutputI2S() { stop(); }
-
-    bool setBuffers(int dmaBufferCount = I2S_DMA_BUF_COUNT_DEFAULT, int dmaBufferBytes = I2S_DMA_BUF_SIZE_DEFAULT) {
-		if (i2sOn || (dmaBufferCount < 3) || (dmaBufferBytes & 3))
-			return false;
-		_buffers = dmaBufferCount;
-		_bufferWords = dmaBufferBytes / 4;
-		return true;
-	}
-
-    bool setRate(int hz) override {
-		if (hz == hertz)
-			return true;
-		hertz = hz;
-		if (i2sOn)
-		{
-			i2s_std_clk_config_t clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG((uint32_t)hz);
-	#if SOC_CLK_APLL_SUPPORTED
-			clk_cfg.clk_src = i2s_clock_src_t::I2S_CLK_SRC_APLL;
-	#endif
-			i2s_channel_disable(_tx_handle);
-			i2s_channel_reconfig_std_clock(_tx_handle, &clk_cfg);
-			i2s_channel_enable(_tx_handle);
-		}
-		return true;
-	}
-    int getRate() const override { return hertz; }
-	bool isRunning() const override { return i2sOn; }
-
-    bool begin(std::function<void(i2s_chan_handle_t)> initCallback = 0) override {
-		if (i2sOn)
-			return false;
-
-		i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
-		chan_cfg.dma_desc_num = _buffers;
-		chan_cfg.dma_frame_num = _bufferWords;
-		chan_cfg.auto_clear = true;
-		assert(ESP_OK == i2s_new_channel(&chan_cfg, &_tx_handle, nullptr));
-
-		i2s_std_config_t std_cfg = {
-			.clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG((uint32_t)hertz),
-			.slot_cfg = I2S_STD_MSB_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
-			.gpio_cfg = {
-				.mclk = (mclk_pin < 0) ? I2S_GPIO_UNUSED : (gpio_num_t)mclk_pin,
-				.bclk = (bclk_pin < 0) ? I2S_GPIO_UNUSED : (gpio_num_t)bclk_pin,
-				.ws = (ws_pin < 0) ? I2S_GPIO_UNUSED : (gpio_num_t)ws_pin,
-				.dout = (dout_pin < 0) ? I2S_GPIO_UNUSED : (gpio_num_t)dout_pin,
-				.din = I2S_GPIO_UNUSED,
-				.invert_flags = {
-					.mclk_inv = false,
-					.bclk_inv = false,
-					.ws_inv = false,
-				},
-			},
-		};
-	#if SOC_CLK_APLL_SUPPORTED
-		std_cfg.clk_cfg.clk_src = i2s_clock_src_t::I2S_CLK_SRC_APLL;
-	#endif
-		std_cfg.slot_cfg.bit_shift = true;
-		assert(ESP_OK == i2s_channel_init_std_mode(_tx_handle, &std_cfg));
-
-		int16_t a[2] = {0, 0};
-		size_t written = 0;
-		do {
-			i2s_channel_preload_data(_tx_handle, (void*)a, sizeof(a), &written);
-		} while (written);
-
-		if (initCallback)
-			initCallback(_tx_handle);
-		assert(ESP_OK == i2s_channel_enable(_tx_handle));
-
-		i2sOn = true;
-		return true;
-	}
-    bool consumeSample(const int16_t sample[2]) override {
-		if (!i2sOn)
-			return false;
-
-		uint32_t s32 = ((uint32_t)((uint16_t)sample[1]) << 16) | (uint32_t)((uint16_t)sample[0] & 0xffff);
-		
-		size_t i2s_bytes_written = sizeof(uint32_t);
-		i2s_channel_write(_tx_handle, (const char*)&s32, sizeof(uint32_t), &i2s_bytes_written, 0);
-		return i2s_bytes_written;
-	}
-    bool stop() override {
-		if (i2sOn) {
-			i2sOn = false;
-			i2s_channel_disable(_tx_handle);
-			i2s_del_channel(_tx_handle);
-		}
-		return true;
-	}
-
-private:
-    uint32_t hertz;
-    bool i2sOn;
-    int8_t dout_pin, mclk_pin, bclk_pin, ws_pin;
-    size_t _buffers;
-    size_t _bufferWords;
-};
 
 class VBanPacket
 {
@@ -417,6 +284,7 @@ class VBANReceiver : public Component {
   void set_stream_name(const std::string name) { stream_name_ = std::move(name); }
   void set_src_ip(const std::string src_ip) { src_ip_ = network::IPAddress(src_ip); }
   void set_idle_timeout_ms(uint32_t ms) { idle_timeout_ms_ = ms; }
+  void set_target_latency_ms(uint32_t ms) { target_latency_ms_ = ms; }
   void set_dout_pin(int dout_pin) { dout_pin_ = (gpio_num_t)dout_pin; }
   void set_mclk_pin(int mclk_pin) { mclk_pin_ = (gpio_num_t)mclk_pin; }
   void set_bclk_pin(int bclk_pin) { bclk_pin_ = (gpio_num_t)bclk_pin; }
@@ -455,6 +323,14 @@ class VBANReceiver : public Component {
       mark_failed();
       return;
     }
+
+	PlaybackEngine::Pins pins;
+	pins.dout = dout_pin_;
+	pins.mclk = mclk_pin_;
+	pins.bclk = bclk_pin_;
+	pins.ws = lrclk_pin_;
+	engine_.set_pins(pins);
+	engine_.set_target_latency_ms(target_latency_ms_);
 
 	struct timeval timeout;
 	timeout.tv_sec = 0;
@@ -501,7 +377,9 @@ class VBANReceiver : public Component {
     ESP_LOGCONFIG("vban_rx", "  Raw packets received: %u", (unsigned) raw_packets_received_);
     ESP_LOGCONFIG("vban_rx", "  Packets received: %u", (unsigned) packets_received_);
     ESP_LOGCONFIG("vban_rx", "  Packets lost:     %u", (unsigned) packets_lost_);
-	ESP_LOGCONFIG("vban_rx", "  Data overflows:   %u", (unsigned) data_overflows_);
+	ESP_LOGCONFIG("vban_rx", "  Target latency:   %u ms", (unsigned) target_latency_ms_);
+	ESP_LOGCONFIG("vban_rx", "  Underruns:        %u", (unsigned) engine_.underruns());
+	ESP_LOGCONFIG("vban_rx", "  Overruns:         %u", (unsigned) engine_.overruns());
     ESP_LOGCONFIG("vban_rx", "  Out of order:     %u", (unsigned) packets_out_of_order_);
 	ESP_LOGCONFIG("vban_rx", "  Playing: %s", playing() ? "YES" : "NO");
     ESP_LOGCONFIG("vban_rx", "  Current stream name: %s", current_stream_name_.c_str());
@@ -509,26 +387,26 @@ class VBANReceiver : public Component {
 	ESP_LOGCONFIG("vban_rx", "  ESP-IDF: %s", esp_get_idf_version());
   }
   
-  bool playing() const { return audioOut && audioOut->isRunning(); }
+  bool playing() const { return playing_.load(); }
 
  protected:
- 
+
   static void socketTask_(void *pvParams)
   {
 	VBANReceiver *inst = static_cast<VBANReceiver*>(pvParams);
 	inst->socketTask();
   }
   void socketTask()
-  {	  
+  {
 	sockBuff_.assign(2000, 0);
 	current_stream_name_.reserve(16);
 
 	struct sockaddr_in from;
-    socklen_t fromlen = sizeof(from);
 
     for (;;) {
+      socklen_t fromlen = sizeof(from);
       int n = ::recvfrom(sock_, sockBuff_.data(), sockBuff_.size(), 0, (struct sockaddr *)&from, &fromlen);
-						
+
 	  if (n >= 0) {
 		raw_packets_received_++;
 		// Build from octets: casting sockaddr_in to ip_addr_t reads past it when lwIP has IPv6.
@@ -547,23 +425,19 @@ class VBANReceiver : public Component {
 		    log_format_warning_("header", 0);
 		}
 	  }
-	  else {
-	    if (errno == EINPROGRESS || errno == EAGAIN || errno == EWOULDBLOCK) {
-          // not an error
-        }
-		else {
-		  ESP_LOGD("vban_rx", "Socket error, errno: %d", errno);
-		}
-		if (playing() && (millis() - last_packet_ms_) > idle_timeout_ms_) {
-		  stop_playback_();
-		}
-	  
+	  else if (errno != EINPROGRESS && errno != EAGAIN && errno != EWOULDBLOCK) {
+		ESP_LOGD("vban_rx", "Socket error, errno: %d", errno);
 		vTaskDelay(1);
-      }
+	  }
+
+	  if (playing() && (millis() - last_packet_ms_) > idle_timeout_ms_)
+		stop_playback_();
+	  if (playing())
+		periodic_();
     }
 	vTaskDelete(0);
   }
- 
+
   bool handle_packet_(const VBanPacket &packet) {
 	if (packet.getProtocol() != VBanPacket::VBAN_PROTOCOL_AUDIO) {
 	  log_format_warning_("protocol", (unsigned)packet.getProtocol());
@@ -581,89 +455,126 @@ class VBANReceiver : public Component {
 	  log_format_warning_("stream", 0);
 	  return false;
 	}
+	int sample_count;
+	const int16_t *pcm = packet.getSamplesData(&sample_count);
+	if (sample_count <= 0 || (sample_count & 1) != 0) {
+	  log_format_warning_("sample count", (unsigned) sample_count);
+	  return false;
+	}
+	const uint32_t frames = (uint32_t) sample_count / 2;
+
+	bool name_changed = false;
 	if (!packet.checkStreamName(current_stream_name_.c_str())) {
 	  packet.getStreamName(current_stream_name_);
 	  publish_text_();
+	  name_changed = true;
 	}
-	
 
-	unsigned sr = packet.getSampleRate();
+	// A new stream, a new rate or a restarted sender all mean a new timeline:
+	// rebuild the output and buffer back up to the target.
+	const unsigned sr = packet.getSampleRate();
+	const uint32_t frame = packet.getFrameNum();
+	int32_t diff = have_counter_ ? (int32_t) (frame - (last_frame_counter_ + 1)) : 0;
 	if (playing()) {
-	  if (sr != audioOut->getRate()) {
-		audioOut->setRate(sr);
-		update_current_samplerate(sr);
+	  const char *why = nullptr;
+	  if (sr != engine_.sample_rate())
+		why = "sample rate changed";
+	  else if (name_changed)
+		why = "stream changed";
+	  else if (diff <= -MAX_REORDER_PACKETS)
+		why = "sender restarted";
+	  if (why != nullptr) {
+		ESP_LOGI("vban_rx", "Restarting output: %s", why);
+		engine_.stop();
+		playing_ = false;
 	  }
 	}
-	else {
-	  start_playback_(sr);
-	  update_current_samplerate(sr);
+	if (!playing()) {
+	  if (!start_playback_(sr))
+		return false;
+	  diff = 0;
 	}
 
-    uint32_t frame = packet.getFrameNum();
-    if (packets_received_ > 0) {
-      uint32_t expected = last_frame_counter_ + 1;
-      if (frame != expected) {
-        int32_t diff = (int32_t)(frame - expected);
-        if (diff > 0) {
-          packets_lost_ += diff;
-        } else {
-          packets_out_of_order_++;
-        }
-      }
-    }
-    last_frame_counter_ = frame;
-
-    packets_received_++;
-    last_packet_ms_ = millis();
-
-	int vbanNbr;
-	const int16_t *pcmSamples = packet.getSamplesData(&vbanNbr);
-	if ((vbanNbr & 1) == 0) {
-	  for (; vbanNbr > 0; ) {
-		if (audioOut->consumeSample(pcmSamples)) {
-		  vbanNbr -= 2;
-		  pcmSamples += 2;
-		}
-		else {
-		  data_overflows_++;
-		  break;
-		}
-	  }
+	if (diff < 0) {
+	  // Late or duplicate: its slot was already played or concealed.
+	  packets_out_of_order_++;
+	  return true;
 	}
+	if (diff > 0) {
+	  packets_lost_ += diff;
+	  // Fill the gap so later audio keeps its place in the timeline; a gap
+	  // longer than the buffer will have underrun anyway.
+	  const uint64_t gap = (uint64_t) diff * frames;
+	  if (gap <= (uint64_t) sr * engine_.target_latency_ms() / 1000)
+		engine_.push_silence((uint32_t) gap);
+	}
+	have_counter_ = true;
+	last_frame_counter_ = frame;
+	packets_received_++;
+	last_packet_ms_ = millis();
+
+	engine_.push((const uint8_t *) pcm, frames);
 	return true;
   }
 
+  // Runs in the socket task about once a second while playing.
+  void periodic_() {
+	const uint32_t now = millis();
+	if (now - last_periodic_ms_ < 1000)
+	  return;
+	last_periodic_ms_ = now;
 
-  void log_format_warning_(const char *field, uint8_t value) {
+	float fill_ms, window_s;
+	if (engine_.take_fill_window(&fill_ms, &window_s))
+	  fill_ms_ = fill_ms;
+	else
+	  fill_ms_ = NAN;
+
+	if (now - last_report_ms_ >= REPORT_INTERVAL_MS) {
+	  last_report_ms_ = now;
+	  ESP_LOGI("vban_rx", "fill %.2f ms (target %u), underruns %u, overruns %u, lost %u",
+			   fill_ms_.load(), (unsigned) engine_.target_latency_ms(), (unsigned) engine_.underruns(),
+			   (unsigned) engine_.overruns(), (unsigned) packets_lost_);
+	}
+  }
+
+
+  void log_format_warning_(const char *field, unsigned value) {
     uint32_t now = millis();
-    if (now - last_format_warning_ms_ < 1000) 
+    if (now - last_format_warning_ms_ < 1000)
 	  return;
     last_format_warning_ms_ = now;
 
-    ESP_LOGD("vban_rx", "Rejecting packet: unsupported %s=%u (expected stereo PCM16)", field, (unsigned) value);
+    ESP_LOGD("vban_rx", "Rejecting packet: unsupported %s=%u (expected stereo PCM16)", field, value);
   }
 
-  void start_playback_(unsigned sampleRate) {
-	if (!audioOut) {
-		std::unique_ptr<AudioOutputI2S> i2s = std::make_unique<AudioOutputI2S>(dout_pin_, mclk_pin_, bclk_pin_, lrclk_pin_);
-		i2s->setBuffers(16, 2048);
-		audioOut = std::move(i2s);
-	}
-	audioOut->setRate(sampleRate);
-	audioOut->begin();
-
+  bool start_playback_(unsigned sampleRate) {
+	const uint32_t now = millis();
+	if (start_failed_ && now - last_start_attempt_ms_ < 5000)
+	  return false;
+	last_start_attempt_ms_ = now;
+	start_failed_ = !engine_.start(sampleRate);
+	if (start_failed_)
+	  return false;
+	playing_ = true;
+	have_counter_ = false;
+	last_packet_ms_ = now;
+	update_current_samplerate(sampleRate);
     ESP_LOGD("vban_rx", "Stream '%s' started", current_stream_name_.c_str());
+	return true;
   }
 
   void stop_playback_() {
-	audioOut->stop();
+	engine_.stop();
+	playing_ = false;
+	fill_ms_ = NAN;
 	update_current_src_ip(network::IPAddress{});
 	current_stream_name_.resize(0);
 	publish_text_();
 	update_current_samplerate(0);
     ESP_LOGD("vban_rx", "Stream idle");
   }
-  
+
   void update_current_samplerate(uint32_t sr) {
 	current_samplerate_ = sr;
 	samplerate_dirty_ = true;
@@ -690,8 +601,18 @@ class VBANReceiver : public Component {
   }
 
   static constexpr UBaseType_t SOCKET_TASK_PRIORITY = 12;
+  static constexpr int32_t MAX_REORDER_PACKETS = 32;
+  static constexpr uint32_t REPORT_INTERVAL_MS = 10000;
 
-  std::unique_ptr<AudioOutput> audioOut;
+  PlaybackEngine engine_;
+  std::atomic<bool> playing_{false};
+  std::atomic<float> fill_ms_{NAN};
+  bool have_counter_{false};
+  bool start_failed_{false};
+  uint32_t last_start_attempt_ms_{0};
+  uint32_t last_periodic_ms_{0};
+  uint32_t last_report_ms_{0};
+  uint32_t target_latency_ms_{100};
   int sock_{-1};
   std::vector<uint8_t> sockBuff_;
   uint16_t listen_port_{6980};
@@ -705,7 +626,6 @@ class VBANReceiver : public Component {
   uint32_t raw_packets_received_{0};
   uint32_t packets_received_{0};
   uint32_t packets_lost_{0};
-  uint32_t data_overflows_{0};
   uint32_t packets_out_of_order_{0};
   uint32_t last_frame_counter_{0};
   std::atomic<uint32_t> current_samplerate_{0};
