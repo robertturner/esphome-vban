@@ -1,6 +1,8 @@
 #pragma once
 #include "esphome.h"
 #include <driver/i2s_std.h>
+#include <esp_system.h>
+#include <esp_idf_version.h>
 
 #ifdef USE_SENSOR
 #include "esphome/components/sensor/sensor.h"
@@ -19,6 +21,8 @@
 #include <vector>
 #include <algorithm>
 #include <memory>
+#include <mutex>
+#include <atomic>
 
 namespace esphome {
 namespace vban_receiver {
@@ -153,7 +157,7 @@ public:
 	}
 
 private:
-    uint16_t hertz;
+    uint32_t hertz;
     bool i2sOn;
     int8_t dout_pin, mclk_pin, bclk_pin, ws_pin;
     size_t _buffers;
@@ -457,13 +461,36 @@ class VBANReceiver : public Component {
 	timeout.tv_usec = 50000;
 	::setsockopt(sock_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 
-	xTaskCreate(socketTask_, "vban", 3000, this, ESP_TASK_PRIO_MAX - 1, 0);
+	// Priority below the EMAC rx task (15) and lwIP tcpip task (18): this task only
+	// copies packets out of the socket, so it must never starve the network stack.
+	xTaskCreate(socketTask_, "vban", 4096, this, SOCKET_TASK_PRIORITY, 0);
 
     ESP_LOGI("vban_rx", "Listening on UDP %d for VBAN stream '%s'", listen_port_, stream_name_.c_str());
   }
   
+  // Entities are not thread-safe: the socket task only records changes, and they
+  // are published from the main loop here.
   void loop() override {
-	  disable_loop(); // We use our own thread
+	if (samplerate_dirty_.exchange(false)) {
+#ifdef USE_SENSOR
+	  if (samplerate_info_)
+		samplerate_info_->publish_state(current_samplerate_.load());
+#endif
+	}
+	if (text_dirty_.exchange(false)) {
+	  std::string name, ip;
+	  {
+		std::lock_guard<std::mutex> lock(text_mutex_);
+		name = pub_stream_name_;
+		ip = pub_src_ip_;
+	  }
+#ifdef USE_TEXT_SENSOR
+	  if (streamname_info_)
+		streamname_info_->publish_state(name);
+	  if (src_ip_info_)
+		src_ip_info_->publish_state(ip);
+#endif
+	}
   }
 
   void dump_config() override {
@@ -478,7 +505,8 @@ class VBANReceiver : public Component {
     ESP_LOGCONFIG("vban_rx", "  Out of order:     %u", (unsigned) packets_out_of_order_);
 	ESP_LOGCONFIG("vban_rx", "  Playing: %s", playing() ? "YES" : "NO");
     ESP_LOGCONFIG("vban_rx", "  Current stream name: %s", current_stream_name_.c_str());
-	ESP_LOGCONFIG("vban_rx", "  Current samplerate: %u", current_samplerate_);
+	ESP_LOGCONFIG("vban_rx", "  Current samplerate: %u", (unsigned) current_samplerate_.load());
+	ESP_LOGCONFIG("vban_rx", "  ESP-IDF: %s", esp_get_idf_version());
   }
   
   bool playing() const { return audioOut && audioOut->isRunning(); }
@@ -503,7 +531,9 @@ class VBANReceiver : public Component {
 						
 	  if (n >= 0) {
 		raw_packets_received_++;
-		network::IPAddress from_ip((ip_addr_t*)&from.sin_addr.s_addr);
+		// Build from octets: casting sockaddr_in to ip_addr_t reads past it when lwIP has IPv6.
+		const uint8_t *octets = (const uint8_t *) &from.sin_addr.s_addr;
+		network::IPAddress from_ip(octets[0], octets[1], octets[2], octets[3]);
 
 		if (!src_ip_.is_set() || src_ip_ == from_ip) {
 		  VBanPacket packet(sockBuff_.data(), n);
@@ -553,8 +583,7 @@ class VBANReceiver : public Component {
 	}
 	if (!packet.checkStreamName(current_stream_name_.c_str())) {
 	  packet.getStreamName(current_stream_name_);
-	  if (streamname_info_)
-		streamname_info_->publish_state(current_stream_name_);
+	  publish_text_();
 	}
 	
 
@@ -611,7 +640,7 @@ class VBANReceiver : public Component {
 	  return;
     last_format_warning_ms_ = now;
 
-    ESP_LOGD("vban_rx", "Rejecting packet: unsupported %s=%u (expected mono PCM16 @ 16kHz)", field, (unsigned) value);
+    ESP_LOGD("vban_rx", "Rejecting packet: unsupported %s=%u (expected stereo PCM16)", field, (unsigned) value);
   }
 
   void start_playback_(unsigned sampleRate) {
@@ -630,26 +659,37 @@ class VBANReceiver : public Component {
 	audioOut->stop();
 	update_current_src_ip(network::IPAddress{});
 	current_stream_name_.resize(0);
-	if (streamname_info_)
-	  streamname_info_->publish_state(current_stream_name_);
+	publish_text_();
 	update_current_samplerate(0);
     ESP_LOGD("vban_rx", "Stream idle");
   }
   
   void update_current_samplerate(uint32_t sr) {
 	current_samplerate_ = sr;
-	if (samplerate_info_)
-	  samplerate_info_->publish_state(current_samplerate_);
+	samplerate_dirty_ = true;
   }
   
   void update_current_src_ip(network::IPAddress current_src_ip) {
 	  current_src_ip_ = std::move(current_src_ip);
-	  if (src_ip_info_) {
-		char buf[network::IP_ADDRESS_BUFFER_SIZE];
-		current_src_ip_.str_to(buf);
-		src_ip_info_->publish_state(buf);
-	  }
+	  publish_text_();
   }
+
+  // Called from the socket task: hand the strings to loop() for publishing.
+  void publish_text_() {
+	char buf[network::IP_ADDRESS_BUFFER_SIZE];
+	if (current_src_ip_.is_set())
+	  current_src_ip_.str_to(buf);
+	else
+	  buf[0] = '\0';
+	{
+	  std::lock_guard<std::mutex> lock(text_mutex_);
+	  pub_stream_name_ = current_stream_name_;
+	  pub_src_ip_ = buf;
+	}
+	text_dirty_ = true;
+  }
+
+  static constexpr UBaseType_t SOCKET_TASK_PRIORITY = 12;
 
   std::unique_ptr<AudioOutput> audioOut;
   int sock_{-1};
@@ -668,7 +708,12 @@ class VBANReceiver : public Component {
   uint32_t data_overflows_{0};
   uint32_t packets_out_of_order_{0};
   uint32_t last_frame_counter_{0};
-  uint32_t current_samplerate_{0};
+  std::atomic<uint32_t> current_samplerate_{0};
+  std::atomic<bool> samplerate_dirty_{false};
+  std::atomic<bool> text_dirty_{false};
+  std::mutex text_mutex_;
+  std::string pub_stream_name_;
+  std::string pub_src_ip_;
   gpio_num_t dout_pin_{(gpio_num_t)-1}, mclk_pin_{(gpio_num_t)-1}, bclk_pin_{(gpio_num_t)-1}, lrclk_pin_{(gpio_num_t)-1};
 
 #ifdef USE_TEXT_SENSOR
