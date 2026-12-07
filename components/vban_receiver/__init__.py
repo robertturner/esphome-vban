@@ -19,7 +19,7 @@ AUTO_LOAD = ["socket"]
 
 CONF_VBANRECEIVER_ID = "vban_receiver_id"
 vban_receiver_ns = cg.esphome_ns.namespace("vban_receiver")
-VBANReceiver = vban_receiver_ns.class_("VBANReceiver", cg.Component)
+VBANReceiver = vban_receiver_ns.class_("VBANReceiver", cg.PollingComponent)
 
 #CONF_SPEAKER = "speaker"
 CONF_LISTEN_PORT = "listen_port"
@@ -27,6 +27,8 @@ CONF_STREAM_NAME = "stream_name"
 CONF_SRC_IP = "src_ip"
 CONF_IDLE_TIMEOUT_MS = "idle_timeout_ms"
 CONF_TARGET_LATENCY_MS = "target_latency_ms"
+CONF_SERVO_TIME_CONSTANT = "servo_time_constant"
+CONF_MAX_CORRECTION_PPM = "max_correction_ppm"
 
 CONF_I2S_DOUT_PIN = "i2s_dout_pin"
 CONF_I2S_MCLK_PIN = "i2s_mclk_pin"
@@ -49,11 +51,17 @@ CONFIG_SCHEMA = cv.All(
         cv.Optional(CONF_IDLE_TIMEOUT_MS, default=1500): cv.positive_int,
         # Total ring + DMA latency held by the output; the DMA queue alone is 20 ms.
         cv.Optional(CONF_TARGET_LATENCY_MS, default=100): cv.int_range(min=40, max=300),
+        # Rate servo: closed-loop time constant and correction limit.
+        cv.Optional(CONF_SERVO_TIME_CONSTANT, default="30s"): cv.All(
+            cv.positive_time_period_milliseconds,
+            cv.Range(min=cv.TimePeriod(seconds=5), max=cv.TimePeriod(seconds=600)),
+        ),
+        cv.Optional(CONF_MAX_CORRECTION_PPM, default=200): cv.float_range(min=10, max=1000),
         cv.Required(CONF_I2S_DOUT_PIN): pins.internal_gpio_output_pin_number,
         cv.Optional(CONF_I2S_MCLK_PIN): pins.internal_gpio_output_pin_number,
         cv.Required(CONF_I2S_BCLK_PIN): pins.internal_gpio_output_pin_number,
         cv.Required(CONF_I2S_LRCLK_PIN): pins.internal_gpio_output_pin_number,
-    }).extend(cv.COMPONENT_SCHEMA),
+    }).extend(cv.polling_component_schema("10s")),
     _consume_sockets
 )
 
@@ -73,6 +81,8 @@ async def to_code(config):
         cg.add(var.set_src_ip(config[CONF_SRC_IP]))
     cg.add(var.set_idle_timeout_ms(config[CONF_IDLE_TIMEOUT_MS]))
     cg.add(var.set_target_latency_ms(config[CONF_TARGET_LATENCY_MS]))
+    cg.add(var.set_servo_time_constant(config[CONF_SERVO_TIME_CONSTANT].total_milliseconds / 1000.0))
+    cg.add(var.set_max_correction_ppm(config[CONF_MAX_CORRECTION_PPM]))
     cg.add(var.set_dout_pin(config[CONF_I2S_DOUT_PIN]))
     if CONF_I2S_MCLK_PIN in config:
         cg.add(var.set_mclk_pin(config[CONF_I2S_MCLK_PIN]))

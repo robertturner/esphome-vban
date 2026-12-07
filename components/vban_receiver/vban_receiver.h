@@ -279,13 +279,15 @@ private:
   int pktLen;
 };
 
-class VBANReceiver : public Component {
+class VBANReceiver : public PollingComponent {
  public: 
   void set_listen_port(uint16_t port) { listen_port_ = port; }
   void set_stream_name(const std::string name) { stream_name_ = std::move(name); }
   void set_src_ip(const std::string src_ip) { src_ip_ = network::IPAddress(src_ip); }
   void set_idle_timeout_ms(uint32_t ms) { idle_timeout_ms_ = ms; }
   void set_target_latency_ms(uint32_t ms) { target_latency_ms_ = ms; }
+  void set_servo_time_constant(float seconds) { servo_time_constant_s_ = seconds; }
+  void set_max_correction_ppm(float ppm) { max_correction_ppm_ = ppm; }
   void set_dout_pin(int dout_pin) { dout_pin_ = (gpio_num_t)dout_pin; }
   void set_mclk_pin(int mclk_pin) { mclk_pin_ = (gpio_num_t)mclk_pin; }
   void set_bclk_pin(int bclk_pin) { bclk_pin_ = (gpio_num_t)bclk_pin; }
@@ -296,6 +298,11 @@ class VBANReceiver : public Component {
 #endif  // USE_TEXT_SENSOR
 #ifdef USE_SENSOR
   void set_samplerate_sensor(sensor::Sensor *samplerate_info) { samplerate_info_ = samplerate_info; }
+  void set_buffer_fill_sensor(sensor::Sensor *s) { buffer_fill_sensor_ = s; }
+  void set_rate_correction_sensor(sensor::Sensor *s) { rate_correction_sensor_ = s; }
+  void set_underruns_sensor(sensor::Sensor *s) { underruns_sensor_ = s; }
+  void set_overruns_sensor(sensor::Sensor *s) { overruns_sensor_ = s; }
+  void set_packets_lost_sensor(sensor::Sensor *s) { packets_lost_sensor_ = s; }
 #endif  // USE_SENSOR
 
 
@@ -371,6 +378,22 @@ class VBANReceiver : public Component {
 	}
   }
 
+  // Servo diagnostics, every update_interval.
+  void update() override {
+#ifdef USE_SENSOR
+	if (buffer_fill_sensor_)
+	  buffer_fill_sensor_->publish_state(fill_ms_.load());
+	if (rate_correction_sensor_)
+	  rate_correction_sensor_->publish_state(ppm_applied_.load());
+	if (underruns_sensor_)
+	  underruns_sensor_->publish_state(engine_.underruns());
+	if (overruns_sensor_)
+	  overruns_sensor_->publish_state(engine_.overruns());
+	if (packets_lost_sensor_)
+	  packets_lost_sensor_->publish_state(packets_lost_.load());
+#endif
+  }
+
   void dump_config() override {
     ESP_LOGCONFIG("vban_rx", "VBAN Receiver:");
     ESP_LOGCONFIG("vban_rx", "  Listen port: %d", listen_port_);
@@ -378,8 +401,10 @@ class VBANReceiver : public Component {
     ESP_LOGCONFIG("vban_rx", "  Socket: %s", sock_ >= 0 ? "OK" : "FAILED");
     ESP_LOGCONFIG("vban_rx", "  Raw packets received: %u", (unsigned) raw_packets_received_);
     ESP_LOGCONFIG("vban_rx", "  Packets received: %u", (unsigned) packets_received_);
-    ESP_LOGCONFIG("vban_rx", "  Packets lost:     %u", (unsigned) packets_lost_);
+    ESP_LOGCONFIG("vban_rx", "  Packets lost:     %u", (unsigned) packets_lost_.load());
 	ESP_LOGCONFIG("vban_rx", "  Target latency:   %u ms", (unsigned) target_latency_ms_);
+	ESP_LOGCONFIG("vban_rx", "  Servo: tau %.0f s (Kp %.1f ppm/ms, Ki %.3f ppm/(ms*s)), limit +/-%.0f ppm",
+				  servo_time_constant_s_, servo_.kp(), servo_.ki(), max_correction_ppm_);
 	ESP_LOGCONFIG("vban_rx", "  Underruns:        %u", (unsigned) engine_.underruns());
 	ESP_LOGCONFIG("vban_rx", "  Overruns:         %u", (unsigned) engine_.overruns());
     ESP_LOGCONFIG("vban_rx", "  Out of order:     %u", (unsigned) packets_out_of_order_);
@@ -552,7 +577,7 @@ class VBANReceiver : public Component {
 	  ESP_LOGI("vban_rx", "fill %.2f ms (err %+.2f), rate %+.1f ppm (I %+.1f), %s, underruns %u, overruns %u, lost %u",
 			   fill, fill - (float) engine_.target_latency_ms(), ppm_applied_.load(), servo_.integral(),
 			   locked_ ? "LOCKED" : (engine_.buffering() ? "buffering" : "tracking"),
-			   (unsigned) engine_.underruns(), (unsigned) engine_.overruns(), (unsigned) packets_lost_);
+			   (unsigned) engine_.underruns(), (unsigned) engine_.overruns(), (unsigned) packets_lost_.load());
 	}
   }
 
@@ -726,7 +751,7 @@ class VBANReceiver : public Component {
   uint32_t last_format_warning_ms_{0};
   uint32_t raw_packets_received_{0};
   uint32_t packets_received_{0};
-  uint32_t packets_lost_{0};
+  std::atomic<uint32_t> packets_lost_{0};
   uint32_t packets_out_of_order_{0};
   uint32_t last_frame_counter_{0};
   std::atomic<uint32_t> current_samplerate_{0};
@@ -743,6 +768,11 @@ class VBANReceiver : public Component {
 #endif // USE_TEXT_SENSOR  
 #ifdef USE_SENSOR
   sensor::Sensor *samplerate_info_{nullptr};
+  sensor::Sensor *buffer_fill_sensor_{nullptr};
+  sensor::Sensor *rate_correction_sensor_{nullptr};
+  sensor::Sensor *underruns_sensor_{nullptr};
+  sensor::Sensor *overruns_sensor_{nullptr};
+  sensor::Sensor *packets_lost_sensor_{nullptr};
 #endif // USE_SENSOR  
 };
 
