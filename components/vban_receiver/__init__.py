@@ -50,7 +50,7 @@ CONFIG_SCHEMA = cv.All(
         cv.Optional(CONF_SRC_IP): cv.string,
         cv.Optional(CONF_IDLE_TIMEOUT_MS, default=1500): cv.positive_int,
         # Total ring + DMA latency held by the output; the DMA queue alone is 20 ms.
-        cv.Optional(CONF_TARGET_LATENCY_MS, default=100): cv.int_range(min=40, max=300),
+        cv.Optional(CONF_TARGET_LATENCY_MS, default=50): cv.int_range(min=40, max=300),
         # Rate servo: closed-loop time constant and correction limit.
         cv.Optional(CONF_SERVO_TIME_CONSTANT, default="30s"): cv.All(
             cv.positive_time_period_milliseconds,

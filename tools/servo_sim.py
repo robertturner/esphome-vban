@@ -20,7 +20,7 @@ import random
 FS = 48000
 DESC = 4
 F = FS * 5 // 1000            # frames per DMA buffer
-TARGET_MS = 100
+TARGET_MS = 50
 TAU = 30.0
 MAX_PPM = 200.0
 APLL_STEP_PPM = 0.4           # tune resolution
@@ -102,13 +102,19 @@ def run(mismatch_ppm, seed, minutes, pkt=256, burst=2, jitter_ms=0.15, spike_eve
         if t > t_end:
             break
         if kind == 'send':
+            # spike = network stall: everything sent during the stall arrives when it ends
+            stall_end = None
+            if next_spike is not None and t >= next_spike:
+                if t < next_spike + spike_ms * 1e-3:
+                    stall_end = next_spike + spike_ms * 1e-3
+                else:
+                    next_spike += spike_every_s
             for b in range(burst):
                 d = 0.0003 + rng.expovariate(1.0 / (jitter_ms * 1e-3))
-                if next_spike is not None and t >= next_spike:
-                    d += spike_ms * 1e-3
-                    if b == burst - 1:
-                        next_spike += spike_every_s
-                heapq.heappush(events, (t + d + b * 20e-6, seq, 'arrive', pkt)); seq += 1
+                ta = t + d + b * 20e-6
+                if stall_end is not None:
+                    ta = max(ta, stall_end + b * 20e-6)
+                heapq.heappush(events, (ta, seq, 'arrive', pkt)); seq += 1
             heapq.heappush(events, (t + send_period, seq, 'send', 0)); seq += 1
         elif kind == 'arrive':
             level = written - read
@@ -212,11 +218,15 @@ def summarize(name, r, minutes):
 
 
 def main():
+    global TARGET_MS
     ap = argparse.ArgumentParser()
     ap.add_argument('--minutes', type=float, default=30)
     ap.add_argument('--runs', type=int, default=6)
     ap.add_argument('--verbose', action='store_true')
+    ap.add_argument('--target', type=int, default=TARGET_MS, help='target_latency_ms')
+    ap.add_argument('--stall-ms', type=float, default=15.0, help='network stall length in the stall scenario')
     a = ap.parse_args()
+    TARGET_MS = a.target
 
     print(f"Kp={Servo().kp:.1f} ppm/ms  Ki={Servo().ki:.3f} ppm/(ms*s)  target {TARGET_MS} ms\n")
     print("Repeatability across restarts (random phase/jitter, +73 ppm mismatch, fresh servo):")
@@ -231,8 +241,8 @@ def main():
     print("Mismatch range, Voicemeeter-style 2x256 bursts:")
     for ppm in (-150.0, -20.0, 0.0, 20.0, 150.0):
         summarize(f"  {ppm:+6.0f} ppm", run(ppm, 100, a.minutes / 2), a.minutes / 2)
-    print("\nSingle 256-frame packets, 1 ms jitter, 15 ms spike every 60 s:")
-    summarize("  +50 ppm", run(50.0, 7, a.minutes, burst=1, jitter_ms=1.0, spike_every_s=60, spike_ms=15),
+    print(f"\nSingle 256-frame packets, 1 ms jitter, {a.stall_ms:g} ms network stall every 60 s:")
+    summarize("  +50 ppm", run(50.0, 7, a.minutes, burst=1, jitter_ms=1.0, spike_every_s=60, spike_ms=a.stall_ms),
               a.minutes)
     print("\nWarm restart (servo integral carried over from previous stream):")
     sv = Servo()

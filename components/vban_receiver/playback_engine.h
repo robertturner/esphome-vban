@@ -80,7 +80,7 @@ class PlaybackEngine {
   void write_ring_(const uint8_t *src, uint32_t frames);
 
   Pins pins_;
-  uint32_t target_ms_{100};
+  uint32_t target_ms_{50};
   uint32_t rate_{0};
   i2s_chan_handle_t chan_{nullptr};
   bool apll_ref_held_{false};
