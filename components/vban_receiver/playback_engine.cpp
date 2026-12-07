@@ -215,6 +215,7 @@ void PlaybackEngine::push_silence(uint32_t frames) {
 void PlaybackEngine::request_adjust(int32_t frames) {
   portENTER_CRITICAL(&mux_);
   adjust_ = frames;
+  win_disturbed_ = true;  // the step lands inside the current window: don't use it
   portEXIT_CRITICAL(&mux_);
 }
 

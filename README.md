@@ -101,6 +101,8 @@ allocated in internal RAM when a stream starts.
   no error deadband) sets the I2S MCLK through `i2s_channel_tune_rate`. On the ESP32 the clock comes from the APLL
   (sub-ppm steps). The integral term, which is the sender/receiver clock mismatch, is kept across streams.
 - **Lost packets** (VBAN frame-counter gaps) are replaced by silence so later audio keeps its place in time.
+- **One stream at a time.** While a stream plays, packets with a different stream name or source address are
+  ignored until it has been idle for `idle_timeout_ms`.
 
 Logs (INFO) every 10 s while playing:
 

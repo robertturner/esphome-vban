@@ -82,7 +82,7 @@ residual line should be ≪ 1 ppm. For comparison, the old code drifted at the f
 - Unplug the Ethernet cable for ~0.5 s (shorter than `idle_timeout_ms`). Expect `underruns` +1, re-buffer,
   `Aligning`, relock within about 30 s, and the **same** mean offset as before (±1 ms).
 - Change the sample rate in Voicemeeter (48 → 44.1 kHz): `Restarting output: sample rate changed`, lock again.
-- Restart the sender with the same stream name: `Restarting output: sender restarted` (frame counter jumped back).
+- Restart the sender with the same stream name: `Restarting output: frame counter jumped (sender restarted)`.
 
 ## Troubleshooting
 

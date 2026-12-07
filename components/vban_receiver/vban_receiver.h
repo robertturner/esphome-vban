@@ -217,13 +217,11 @@ public:
 
   inline bool checkValid() const
   {
-    if (pktLen <= (VBAN_PACKET_HEADER_BYTES + VBAN_PACKET_COUNTER_BYTES) || (pktLen > VBAN_PACKET_MAX_LEN_BYTES))
+    // Up to 256 frames per packet (1052 bytes for 16-bit stereo); the protocol
+    // caps a packet at VBAN_PROTOCOL_MAX_SIZE.
+    if (pktLen <= (VBAN_PACKET_HEADER_BYTES + VBAN_PACKET_COUNTER_BYTES) || (pktLen > VBAN_PROTOCOL_MAX_SIZE))
         return false;
     if (strncmp("VBAN", (char*)headerStart, 4) != 0)
-        return 0;
-    uint16_t vban_rx_data_bytes = pktLen - (VBAN_PACKET_HEADER_BYTES + VBAN_PACKET_COUNTER_BYTES);
-    uint16_t vban_rx_sample_count = vban_rx_data_bytes / 2;
-    if (vban_rx_sample_count > VBAN_PACKET_MAX_SAMPLES)
         return false;
     return true;
   }
@@ -442,12 +440,8 @@ class VBANReceiver : public PollingComponent {
 
 		if (!src_ip_.is_set() || src_ip_ == from_ip) {
 		  VBanPacket packet(sockBuff_.data(), n);
-		  if (packet.checkValid()) {
-		    if (handle_packet_(packet)) {
-			  if (from_ip != current_src_ip_)
-				update_current_src_ip(std::move(from_ip));
-			}
-		  }
+		  if (packet.checkValid())
+		    handle_packet_(packet, from_ip);
 		  else
 		    log_format_warning_("header", 0);
 		}
@@ -457,7 +451,8 @@ class VBANReceiver : public PollingComponent {
 		vTaskDelay(1);
 	  }
 
-	  if (playing() && (millis() - last_packet_ms_) > idle_timeout_ms_)
+	  // Also covers a stream whose output failed to start, so its sensors clear.
+	  if ((playing() || start_failed_) && (millis() - last_packet_ms_) > idle_timeout_ms_)
 		stop_playback_();
 	  if (playing())
 		periodic_();
@@ -465,7 +460,7 @@ class VBANReceiver : public PollingComponent {
 	vTaskDelete(0);
   }
 
-  bool handle_packet_(const VBanPacket &packet) {
+  bool handle_packet_(const VBanPacket &packet, const network::IPAddress &from_ip) {
 	if (packet.getProtocol() != VBanPacket::VBAN_PROTOCOL_AUDIO) {
 	  log_format_warning_("protocol", (unsigned)packet.getProtocol());
 	  return false;
@@ -490,15 +485,24 @@ class VBANReceiver : public PollingComponent {
 	}
 	const uint32_t frames = (uint32_t) sample_count / 2;
 
-	bool name_changed = false;
-	if (!packet.checkStreamName(current_stream_name_.c_str())) {
-	  packet.getStreamName(current_stream_name_);
-	  publish_text_();
-	  name_changed = true;
+	// While a stream is playing it owns the output: packets with another name
+	// or from another host are ignored until it goes idle. (Restarting on every
+	// alternate packet of two senders would just produce silence.)
+	const bool same_stream = packet.checkStreamName(current_stream_name_.c_str()) && from_ip == current_src_ip_;
+	if ((playing() || start_failed_) && !same_stream) {
+	  log_format_warning_("stream (another stream is playing)", 0);
+	  return false;
 	}
+	if (!same_stream) {
+	  packet.getStreamName(current_stream_name_);
+	  current_src_ip_ = from_ip;
+	  publish_text_();
+	}
+	last_packet_ms_ = millis();
 
-	// A new stream, a new rate or a restarted sender all mean a new timeline:
-	// rebuild the output and buffer back up to the target.
+	// A new rate, or a sender restart (frame counter jumping by 32+ packets
+	// either way), means a new timeline: rebuild the output and buffer back
+	// up to the target.
 	const unsigned sr = packet.getSampleRate();
 	const uint32_t frame = packet.getFrameNum();
 	int32_t diff = have_counter_ ? (int32_t) (frame - (last_frame_counter_ + 1)) : 0;
@@ -506,10 +510,8 @@ class VBANReceiver : public PollingComponent {
 	  const char *why = nullptr;
 	  if (sr != engine_.sample_rate())
 		why = "sample rate changed";
-	  else if (name_changed)
-		why = "stream changed";
-	  else if (diff <= -MAX_REORDER_PACKETS)
-		why = "sender restarted";
+	  else if (diff <= -MAX_REORDER_PACKETS || diff >= MAX_GAP_PACKETS)
+		why = "frame counter jumped (sender restarted)";
 	  if (why != nullptr) {
 		ESP_LOGI("vban_rx", "Restarting output: %s", why);
 		engine_.stop();
@@ -528,7 +530,7 @@ class VBANReceiver : public PollingComponent {
 	  return true;
 	}
 	if (diff > 0) {
-	  packets_lost_ += diff;
+	  packets_lost_ += (uint32_t) diff;
 	  // Fill the gap so later audio keeps its place in the timeline; a gap
 	  // longer than the buffer will have underrun anyway.
 	  const uint64_t gap = (uint64_t) diff * frames;
@@ -538,7 +540,6 @@ class VBANReceiver : public PollingComponent {
 	have_counter_ = true;
 	last_frame_counter_ = frame;
 	packets_received_++;
-	last_packet_ms_ = millis();
 
 	engine_.push((const uint8_t *) pcm, frames);
 	return true;
@@ -564,8 +565,6 @@ class VBANReceiver : public PollingComponent {
 	if (!valid) {
 	  if (engine_.buffering())
 		fill_ms_ = NAN;
-	} else if (skip_windows_ > 0) {
-	  skip_windows_--;  // window straddled a step correction
 	} else {
 	  fill_ms_ = fill_ms;
 	  servo_step_(fill_ms - (float) engine_.target_latency_ms(), window_s);
@@ -596,7 +595,6 @@ class VBANReceiver : public PollingComponent {
 	  engine_.request_adjust((int32_t) lroundf(err_ms * frames_per_ms));
 	  align_pending_ = false;
 	  big_error_windows_ = 0;
-	  skip_windows_ = 1;
 	  return;
 	}
 	align_pending_ = false;
@@ -662,7 +660,6 @@ class VBANReceiver : public PollingComponent {
 	last_resumes_ = engine_.resumes();
 	align_pending_ = true;
 	big_error_windows_ = 0;
-	skip_windows_ = 0;
 	set_locked_(false);
 	last_packet_ms_ = now;
 	update_current_samplerate(sampleRate);
@@ -673,6 +670,7 @@ class VBANReceiver : public PollingComponent {
   void stop_playback_() {
 	engine_.stop();
 	playing_ = false;
+	start_failed_ = false;
 	fill_ms_ = NAN;
 	update_current_src_ip(network::IPAddress{});
 	current_stream_name_.resize(0);
@@ -694,10 +692,7 @@ class VBANReceiver : public PollingComponent {
   // Called from the socket task: hand the strings to loop() for publishing.
   void publish_text_() {
 	char buf[network::IP_ADDRESS_BUFFER_SIZE];
-	if (current_src_ip_.is_set())
-	  current_src_ip_.str_to(buf);
-	else
-	  buf[0] = '\0';
+	current_src_ip_.str_to(buf);  // "0.0.0.0" when idle, as before
 	{
 	  std::lock_guard<std::mutex> lock(text_mutex_);
 	  pub_stream_name_ = current_stream_name_;
@@ -708,6 +703,7 @@ class VBANReceiver : public PollingComponent {
 
   static constexpr UBaseType_t SOCKET_TASK_PRIORITY = 12;
   static constexpr int32_t MAX_REORDER_PACKETS = 32;
+  static constexpr int32_t MAX_GAP_PACKETS = 32;
   static constexpr uint32_t REPORT_INTERVAL_MS = 10000;
 
   PlaybackEngine engine_;
@@ -736,7 +732,6 @@ class VBANReceiver : public PollingComponent {
   uint32_t last_resumes_{0};
   uint32_t big_error_windows_{0};
   uint32_t lock_windows_{0};
-  uint32_t skip_windows_{0};
   bool align_pending_{false};
   bool locked_{false};
   int sock_{-1};

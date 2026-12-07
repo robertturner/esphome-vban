@@ -116,6 +116,7 @@ def run(mismatch_ppm, seed, minutes, pkt=256, burst=2, jitter_ms=0.15, spike_eve
                 overruns += 1
                 steady = target - DESC * F + F // 2
                 adjust = level - steady if level > steady else 0
+                win_disturbed = True
                 continue
             arrivals[written + arg // 2] = t   # middle frame = mean frame latency
             written += arg
@@ -170,7 +171,7 @@ def run(mismatch_ppm, seed, minutes, pkt=256, burst=2, jitter_ms=0.15, spike_eve
             if (align and abs(e) > ALIGN_MS) or big >= STEP_WIN:
                 adjust = int(round(e * FS / 1000))
                 steps.append((round(t, 1), round(-e, 2)))
-                align = False; big = 0; skip = 1
+                align = False; big = 0; win_disturbed = True
                 continue
             align = False
             u = servo.update(e, dt)
