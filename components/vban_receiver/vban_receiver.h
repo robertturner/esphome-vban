@@ -1,6 +1,7 @@
 #pragma once
 #include "esphome.h"
 #include "playback_engine.h"
+#include "rate_servo.h"
 #include <esp_system.h>
 #include <esp_idf_version.h>
 
@@ -331,6 +332,7 @@ class VBANReceiver : public Component {
 	pins.ws = lrclk_pin_;
 	engine_.set_pins(pins);
 	engine_.set_target_latency_ms(target_latency_ms_);
+	servo_.configure(servo_time_constant_s_, max_correction_ppm_);
 
 	struct timeval timeout;
 	timeout.tv_sec = 0;
@@ -524,18 +526,85 @@ class VBANReceiver : public Component {
 	  return;
 	last_periodic_ms_ = now;
 
+	// Every (re)start of audio, including after an underrun, gets re-aligned.
+	const uint32_t resumes = engine_.resumes();
+	if (resumes != last_resumes_) {
+	  last_resumes_ = resumes;
+	  align_pending_ = true;
+	  set_locked_(false);
+	}
+
 	float fill_ms, window_s;
-	if (engine_.take_fill_window(&fill_ms, &window_s))
+	const bool valid = engine_.take_fill_window(&fill_ms, &window_s);
+	if (!valid) {
+	  if (engine_.buffering())
+		fill_ms_ = NAN;
+	} else if (skip_windows_ > 0) {
+	  skip_windows_--;  // window straddled a step correction
+	} else {
 	  fill_ms_ = fill_ms;
-	else
-	  fill_ms_ = NAN;
+	  servo_step_(fill_ms - (float) engine_.target_latency_ms(), window_s);
+	}
 
 	if (now - last_report_ms_ >= REPORT_INTERVAL_MS) {
 	  last_report_ms_ = now;
-	  ESP_LOGI("vban_rx", "fill %.2f ms (target %u), underruns %u, overruns %u, lost %u",
-			   fill_ms_.load(), (unsigned) engine_.target_latency_ms(), (unsigned) engine_.underruns(),
-			   (unsigned) engine_.overruns(), (unsigned) packets_lost_);
+	  const float fill = fill_ms_.load();
+	  ESP_LOGI("vban_rx", "fill %.2f ms (err %+.2f), rate %+.1f ppm (I %+.1f), %s, underruns %u, overruns %u, lost %u",
+			   fill, fill - (float) engine_.target_latency_ms(), ppm_applied_.load(), servo_.integral(),
+			   locked_ ? "LOCKED" : (engine_.buffering() ? "buffering" : "tracking"),
+			   (unsigned) engine_.underruns(), (unsigned) engine_.overruns(), (unsigned) packets_lost_);
 	}
+  }
+
+  void servo_step_(float err_ms, float window_s) {
+	const float frames_per_ms = engine_.sample_rate() / 1000.0f;
+
+	// Large persistent error (or a fresh start): step the buffer instead of
+	// slewing, which at 200 ppm would take 5 s per millisecond.
+	if (fabsf(err_ms) > STEP_THRESHOLD_MS)
+	  big_error_windows_++;
+	else
+	  big_error_windows_ = 0;
+	const bool align = align_pending_ && fabsf(err_ms) > ALIGN_THRESHOLD_MS;
+	if (align || big_error_windows_ >= STEP_AFTER_WINDOWS) {
+	  ESP_LOGI("vban_rx", "%s: stepping buffer by %+.2f ms", align ? "Aligning" : "Large error", -err_ms);
+	  engine_.request_adjust((int32_t) lroundf(err_ms * frames_per_ms));
+	  align_pending_ = false;
+	  big_error_windows_ = 0;
+	  skip_windows_ = 1;
+	  return;
+	}
+	align_pending_ = false;
+
+	const float u = servo_.update(err_ms, window_s);
+	// No deadband on the error; just skip re-tuning for changes below the
+	// clock's resolution (APLL steps are ~0.4 ppm).
+	if (fabsf(u - last_cmd_ppm_) >= ACTUATION_STEP_PPM) {
+	  float applied;
+	  if (engine_.tune_ppm(u, max_correction_ppm_, &applied)) {
+		ppm_applied_ = applied;
+		last_cmd_ppm_ = u;
+	  }
+	}
+
+	if (fabsf(err_ms) < LOCK_THRESHOLD_MS) {
+	  if (++lock_windows_ >= LOCK_AFTER_WINDOWS)
+		set_locked_(true);
+	} else {
+	  lock_windows_ = 0;
+	  if (fabsf(err_ms) > UNLOCK_THRESHOLD_MS)
+		set_locked_(false);
+	}
+  }
+
+  void set_locked_(bool locked) {
+	if (locked == locked_)
+	  return;
+	locked_ = locked;
+	if (!locked)
+	  lock_windows_ = 0;
+	ESP_LOGI("vban_rx", "Rate servo %s: fill %.2f ms, correction %+.1f ppm", locked ? "LOCKED" : "unlocked",
+			 fill_ms_.load(), ppm_applied_.load());
   }
 
 
@@ -558,6 +627,18 @@ class VBANReceiver : public Component {
 	  return false;
 	playing_ = true;
 	have_counter_ = false;
+
+	// Start at the last known clock mismatch rather than at zero.
+	servo_.restart();
+	last_cmd_ppm_ = servo_.integral();
+	float applied;
+	if (engine_.tune_ppm(last_cmd_ppm_, max_correction_ppm_, &applied))
+	  ppm_applied_ = applied;
+	last_resumes_ = engine_.resumes();
+	align_pending_ = true;
+	big_error_windows_ = 0;
+	skip_windows_ = 0;
+	set_locked_(false);
 	last_packet_ms_ = now;
 	update_current_samplerate(sampleRate);
     ESP_LOGD("vban_rx", "Stream '%s' started", current_stream_name_.c_str());
@@ -613,6 +694,26 @@ class VBANReceiver : public Component {
   uint32_t last_periodic_ms_{0};
   uint32_t last_report_ms_{0};
   uint32_t target_latency_ms_{100};
+
+  // Rate servo state (socket task only, except the atomics).
+  static constexpr float ALIGN_THRESHOLD_MS = 0.5f;
+  static constexpr float STEP_THRESHOLD_MS = 5.0f;
+  static constexpr uint32_t STEP_AFTER_WINDOWS = 3;
+  static constexpr float LOCK_THRESHOLD_MS = 0.5f;
+  static constexpr float UNLOCK_THRESHOLD_MS = 1.0f;
+  static constexpr uint32_t LOCK_AFTER_WINDOWS = 30;
+  static constexpr float ACTUATION_STEP_PPM = 0.1f;
+  RateServo servo_;
+  float servo_time_constant_s_{30.0f};
+  float max_correction_ppm_{200.0f};
+  float last_cmd_ppm_{0.0f};
+  std::atomic<float> ppm_applied_{0.0f};
+  uint32_t last_resumes_{0};
+  uint32_t big_error_windows_{0};
+  uint32_t lock_windows_{0};
+  uint32_t skip_windows_{0};
+  bool align_pending_{false};
+  bool locked_{false};
   int sock_{-1};
   std::vector<uint8_t> sockBuff_;
   uint16_t listen_port_{6980};

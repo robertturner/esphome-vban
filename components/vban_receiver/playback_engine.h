@@ -61,8 +61,14 @@ class PlaybackEngine {
   bool buffering() const { return state_.load(std::memory_order_relaxed) != STATE_RUNNING; }
   uint32_t underruns() const { return underruns_.load(std::memory_order_relaxed); }
   uint32_t overruns() const { return overruns_.load(std::memory_order_relaxed); }
+  // Counts every switch from buffering to playing (initial start and after underruns).
+  uint32_t resumes() const { return resumes_.load(std::memory_order_relaxed); }
   uint32_t frames_per_ms() const { return rate_ / 1000; }
   float frames_to_ms(float frames) const { return rate_ ? frames * 1000.0f / (float) rate_ : 0.0f; }
+
+  // Trims the output rate by ppm (positive = faster) via i2s_channel_tune_rate.
+  // *applied_ppm is what the clock tree actually delivered.
+  bool tune_ppm(float ppm, float limit_ppm, float *applied_ppm);
 
  protected:
   enum State : uint32_t { STATE_BUFFERING = 0, STATE_RUNNING = 1 };
@@ -77,6 +83,9 @@ class PlaybackEngine {
   uint32_t target_ms_{100};
   uint32_t rate_{0};
   i2s_chan_handle_t chan_{nullptr};
+  bool apll_ref_held_{false};
+  uint32_t origin_mclk_hz_{0};
+  bool tune_error_logged_{false};
 
   // Ring. written_/read_ are free-running frame counters (single writer each);
   // wpos_ is producer-owned, rpos_ ISR-owned.
@@ -94,6 +103,7 @@ class PlaybackEngine {
   std::atomic<uint32_t> state_{STATE_BUFFERING};
   std::atomic<uint32_t> underruns_{0};
   std::atomic<uint32_t> overruns_{0};
+  std::atomic<uint32_t> resumes_{0};
 
   // Guarded by mux_ (shared with the ISR).
   portMUX_TYPE mux_ = portMUX_INITIALIZER_UNLOCKED;

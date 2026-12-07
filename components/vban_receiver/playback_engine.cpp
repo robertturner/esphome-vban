@@ -4,6 +4,11 @@
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
+#if SOC_CLK_APLL_SUPPORTED
+#include <clk_ctrl_os.h>
+#endif
+
+#include <cmath>
 
 #include <cstring>
 
@@ -106,6 +111,22 @@ bool PlaybackEngine::start(uint32_t sample_rate) {
     stop();
     return false;
   }
+#if SOC_CLK_APLL_SUPPORTED
+  // Work around i2s_channel_tune_rate (IDF 5.5/6.0) releasing the APLL before
+  // reprogramming it: as the only APLL user that drops the refcount to 0,
+  // which trips an assert in periph_rtc_apll_freq_set() or, with asserts off,
+  // powers the APLL down and up on every tune. Holding a second reference
+  // keeps it at >= 1. Taken after init so init itself can still set the APLL
+  // frequency (that is refused while two users hold it).
+  periph_rtc_apll_acquire();
+  apll_ref_held_ = true;
+#endif
+
+  i2s_tuning_info_t info = {};
+  if (i2s_channel_tune_rate(chan_, nullptr, &info) == ESP_OK)
+    origin_mclk_hz_ = (uint32_t) (info.curr_mclk_hz - info.delta_mclk_hz);
+  else
+    origin_mclk_hz_ = 0;
 
   i2s_event_callbacks_t cbs = {};
   cbs.on_sent = on_sent_isr_;
@@ -118,8 +139,9 @@ bool PlaybackEngine::start(uint32_t sample_rate) {
     return false;
   }
 
-  ESP_LOGI(TAG, "Output started: %u Hz, target %u ms, DMA %u x %u frames, ring %u frames", (unsigned) sample_rate,
-           (unsigned) target_ms_, (unsigned) DMA_DESC_NUM, (unsigned) dma_frames_, (unsigned) cap_);
+  ESP_LOGI(TAG, "Output started: %u Hz, MCLK %u Hz, target %u ms, DMA %u x %u frames, ring %u frames",
+           (unsigned) sample_rate, (unsigned) origin_mclk_hz_, (unsigned) target_ms_, (unsigned) DMA_DESC_NUM,
+           (unsigned) dma_frames_, (unsigned) cap_);
   return true;
 }
 
@@ -129,6 +151,13 @@ void PlaybackEngine::stop() {
     i2s_del_channel(chan_);
     chan_ = nullptr;
   }
+#if SOC_CLK_APLL_SUPPORTED
+  if (apll_ref_held_) {
+    periph_rtc_apll_release();
+    apll_ref_held_ = false;
+  }
+#endif
+  origin_mclk_hz_ = 0;
   if (ring_ != nullptr) {
     heap_caps_free(ring_);
     ring_ = nullptr;
@@ -215,6 +244,28 @@ bool PlaybackEngine::take_fill_window(float *fill_ms, float *window_s) {
   return true;
 }
 
+bool PlaybackEngine::tune_ppm(float ppm, float limit_ppm, float *applied_ppm) {
+  if (chan_ == nullptr || origin_mclk_hz_ == 0)
+    return false;
+  const double origin = origin_mclk_hz_;
+  i2s_tuning_config_t cfg = {};
+  cfg.tune_mode = I2S_TUNING_MODE_SET;
+  cfg.tune_mclk_val = (int32_t) std::lround(origin * (1.0 + ppm * 1e-6));
+  const int32_t limit = (int32_t) std::ceil(origin * limit_ppm * 1e-6) + 1;
+  cfg.max_delta_mclk = limit;
+  cfg.min_delta_mclk = -limit;
+  i2s_tuning_info_t info = {};
+  const esp_err_t err = i2s_channel_tune_rate(chan_, &cfg, &info);
+  if (err != ESP_OK) {
+    if (!tune_error_logged_)
+      ESP_LOGE(TAG, "i2s_channel_tune_rate: %s; rate servo inactive", esp_err_to_name(err));
+    tune_error_logged_ = true;
+    return false;
+  }
+  *applied_ppm = (float) (info.delta_mclk_hz * 1e6 / origin);
+  return true;
+}
+
 // ---- ISR side: everything below runs from the I2S interrupt and must be in IRAM.
 // No out-of-line library calls other than ROM memcpy/memset and esp_timer.
 
@@ -252,6 +303,7 @@ void IRAM_ATTR PlaybackEngine::fill_isr_(uint32_t *dst, uint32_t n) {
     adjust_ = 0;
     state = STATE_RUNNING;
     state_.store(STATE_RUNNING, std::memory_order_relaxed);
+    resumes_.store(resumes_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
   }
 
   if (state == STATE_RUNNING) {
